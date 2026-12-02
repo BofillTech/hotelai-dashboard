@@ -33,6 +33,19 @@ const SUPABASE_URL = 'https://nntrvnxsmumzkgavgfui.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5udHJ2bnhzbXVtemtnYXZnZnVpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzI3NjUzMjcsImV4cCI6MjA4ODM0MTMyN30.0fyf9jNzUImxH6-U4Ngmw1UF-cRopZGNwBKQvOnEdeg';
 const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
+// Reads for a hotel dashboard. Signed-in admins query the tables directly (row-level security).
+// Anonymous hotel-staff viewers must pass the hotel password to the dashboard_data function, which checks it server-side
+// and returns only that hotel's rows (anonymous table access is being removed).
+const dashRows = async (what, hotel, authedQuery, opts = {}) => {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (session) return authedQuery();
+  const pw = sessionStorage.getItem('dbpwv_' + hotel.slug) || '';
+  const { data, error } = await supabase.rpc('dashboard_data', {
+    p_slug: hotel.slug, p_password: pw, p_what: what, p_since: opts.since || null, p_limit: opts.limit || null
+  });
+  return { data, error };
+};
+
 // ── Icons (inline SVG) ──
 const icons = {
   dashboard: <svg width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>,
@@ -391,8 +404,8 @@ const DashboardPage = ({ hotel, setPage }) => {
     const load = async () => {
       setLoading(true);
       const [callRes, msgRes] = await Promise.all([
-        supabase.from('calls').select('*').eq('hotel_id', hotel.id).order('created_at', { ascending: false }).limit(100),
-        supabase.from('messages').select('*').eq('hotel_id', hotel.id).order('created_at', { ascending: false }).limit(100)
+        dashRows('calls', hotel, () => supabase.from('calls').select('*').eq('hotel_id', hotel.id).order('created_at', { ascending: false }).limit(100), { limit: 100 }),
+        dashRows('messages', hotel, () => supabase.from('messages').select('*').eq('hotel_id', hotel.id).order('created_at', { ascending: false }).limit(100), { limit: 100 })
       ]);
       setAllCalls(callRes.data || []);
       setAllMessages(msgRes.data || []);
@@ -406,11 +419,11 @@ const DashboardPage = ({ hotel, setPage }) => {
     if (!hotel?.id) return;
     const now = new Date();
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-    supabase.from('calls')
+    dashRows('calls_durations', hotel, () => supabase.from('calls')
       .select('duration_seconds')
       .eq('hotel_id', hotel.id)
       .gte('created_at', monthStart)
-      .not('duration_seconds', 'is', null)
+      .not('duration_seconds', 'is', null), { since: monthStart })
       .then(({ data }) => {
         const totalSec = (data || []).reduce((s, c) => s + (c.duration_seconds || 0), 0);
         setMonthMinutes(Math.round(totalSec / 60));
@@ -582,7 +595,7 @@ const MessagesPage = ({ hotel }) => {
 
   useEffect(() => {
     if (!hotel?.id) return;
-    supabase.from('messages').select('*').eq('hotel_id', hotel.id).order('created_at', { ascending: false })
+    dashRows('messages', hotel, () => supabase.from('messages').select('*').eq('hotel_id', hotel.id).order('created_at', { ascending: false }))
       .then(({ data }) => { setMessages(data || []); setLoading(false); });
   }, [hotel?.id]);
 
@@ -690,7 +703,7 @@ const CallLogPage = ({ hotel }) => {
 
   useEffect(() => {
     if (!hotel?.id) return;
-    supabase.from('calls').select('*').eq('hotel_id', hotel.id).order('created_at', { ascending: false })
+    dashRows('calls', hotel, () => supabase.from('calls').select('*').eq('hotel_id', hotel.id).order('created_at', { ascending: false }))
       .then(({ data }) => { setCalls(data || []); setLoading(false); });
   }, [hotel?.id]);
 
@@ -793,13 +806,13 @@ const UsagePage = ({ hotel }) => {
     setLoading(true);
     const now = new Date();
     const startBound = new Date(now.getFullYear(), now.getMonth() - 12, 1).toISOString();
-    supabase.from('calls')
+    dashRows('calls_durations', hotel, () => supabase.from('calls')
       .select('duration_seconds, created_at')
       .eq('hotel_id', hotel.id)
       .gte('created_at', startBound)
       .not('duration_seconds', 'is', null)
       .order('created_at', { ascending: true })
-      .limit(10000)
+      .limit(10000), { since: startBound, limit: 10000 })
       .then(({ data }) => {
         setCalls(data || []);
         setLoading(false);
@@ -1148,7 +1161,7 @@ const PropertiesTab = ({ hotel, addToast }) => {
   const [form, setForm] = useState({ name: '', description: '', has_resort_fee: false });
 
   const load = async () => {
-    const { data } = await supabase.from('properties').select('*').eq('hotel_id', hotel.id).order('sort_order');
+    const { data } = await dashRows('properties', hotel, () => supabase.from('properties').select('*').eq('hotel_id', hotel.id).order('sort_order'));
     setProperties(data || []); setLoading(false);
   };
   useEffect(() => { if (hotel?.id) load(); }, [hotel?.id]);
@@ -1220,9 +1233,9 @@ const TaxesFeesTab = ({ hotel, addToast }) => {
 
   const load = async () => {
     const [t, f, p] = await Promise.all([
-      supabase.from('taxes').select('*').eq('hotel_id', hotel.id).order('sort_order'),
-      supabase.from('fees').select('*').eq('hotel_id', hotel.id).order('created_at'),
-      supabase.from('properties').select('id, name').eq('hotel_id', hotel.id)
+      dashRows('taxes', hotel, () => supabase.from('taxes').select('*').eq('hotel_id', hotel.id).order('sort_order')),
+      dashRows('fees', hotel, () => supabase.from('fees').select('*').eq('hotel_id', hotel.id).order('created_at')),
+      dashRows('properties', hotel, () => supabase.from('properties').select('id, name').eq('hotel_id', hotel.id))
     ]);
     setTaxes(t.data || []); setFees(f.data || []); setProperties(p.data || []); setLoading(false);
   };
@@ -1339,7 +1352,7 @@ const PhoneRoutingTab = ({ hotel, setHotel, addToast }) => {
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
-    const { data } = await supabase.from('forwarding_numbers').select('*').eq('hotel_id', hotel.id).order('is_primary', { ascending: false });
+    const { data } = await dashRows('forwarding_numbers', hotel, () => supabase.from('forwarding_numbers').select('*').eq('hotel_id', hotel.id).order('is_primary', { ascending: false }));
     setNumbers(data || []); setLoading(false);
   };
   useEffect(() => { if (hotel?.id) load(); }, [hotel?.id]);
@@ -1516,7 +1529,7 @@ const WorkflowsTab = ({ hotel }) => {
 
   useEffect(() => {
     if (!hotel?.id) return;
-    supabase.from('n8n_workflows').select('*').eq('hotel_id', hotel.id).order('workflow_type')
+    dashRows('n8n_workflows', hotel, () => supabase.from('n8n_workflows').select('*').eq('hotel_id', hotel.id).order('workflow_type'))
       .then(({ data }) => { setWorkflows(data || []); setLoading(false); });
   }, [hotel?.id]);
 
@@ -1566,6 +1579,7 @@ const PasswordGate = ({ hotel, onUnlock }) => {
       if (error) { setErr('Verification failed. Try again.'); }
       else if (data === true) {
         sessionStorage.setItem('dbpw_' + hotel.slug, '1');
+        sessionStorage.setItem('dbpwv_' + hotel.slug, pw);
         onUnlock();
       } else {
         setErr('Incorrect password.');
